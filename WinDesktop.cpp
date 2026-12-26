@@ -281,6 +281,117 @@ BOOL IsCurrentInputDesktop() {
 }
 
 
+// 查询当前会话是否处于锁定状态：Win10/11 锁屏幕布(LockApp)仍在 Default 桌面，
+// 仅靠输入桌面名无法识别，需要结合 WTS 会话状态，否则锁屏阶段不会走 SYSTEM 辅助进程。
+BOOL IsSessionLocked() {
+    LPWSTR buffer = NULL;
+    DWORD bytes = 0;
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+        WTSSessionInfoEx, &buffer, &bytes)) {
+        return FALSE;
+    }
+    BOOL locked = FALSE;
+    if (buffer != NULL && bytes >= sizeof(WTSINFOEXW)) {
+        const WTSINFOEXW* info = reinterpret_cast<const WTSINFOEXW*>(buffer);
+        if (info->Level == 1) {
+            LONG flags = info->Data.WTSInfoExLevel1.SessionFlags;
+            if (flags != (LONG)WTS_SESSIONSTATE_UNKNOWN) {
+                locked = (flags == (LONG)WTS_SESSIONSTATE_LOCK);
+            }
+        }
+    }
+    if (buffer != NULL) {
+        WTSFreeMemory(buffer);
+    }
+    return locked;
+}
+
+typedef VOID(WINAPI* SendSASFn)(BOOL);
+
+static bool NotifyServiceSendSAS() {
+    HANDLE hPipe = CreateFileW(L"\\\\.\\pipe\\RemoteRobotServerSas", GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (hPipe == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    BOOL ok = WriteFile(hPipe, "S", 1, &written, NULL);
+    CloseHandle(hPipe);
+    return ok && written == 1;
+}
+
+// 以 SYSTEM 会话辅助进程身份生成 SAS(Ctrl+Alt+Del)。
+// 返回值: 1 已触发; 0 找不到 sas.dll; -1 策略禁止且无法临时放开; -2 无法读写策略注册表
+// 优先通过本机 RemoteClientService 服务管道触发(标准服务上下文)；管道不可用时回退到本地
+// sas.dll!SendSAS。SoftwareSASGeneration 未配置或为 0/2 时临时放开为 1/3 并在调用后恢复。
+int SendSoftwareSAS() {
+    if (NotifyServiceSendSAS()) {
+        return 1;
+    }
+    HANDLE hToken = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken)) {
+        LUID luid;
+        if (LookupPrivilegeValueW(NULL, SE_TCB_NAME, &luid)) {
+            TOKEN_PRIVILEGES tp;
+            ZeroMemory(&tp, sizeof(tp));
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Luid = luid;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(tp), NULL, NULL);
+        }
+        CloseHandle(hToken);
+    }
+
+    const wchar_t* kPolicyPath = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
+    const wchar_t* kPolicyValue = L"SoftwareSASGeneration";
+    HKEY hKey = NULL;
+    LONG openResult = RegCreateKeyExW(HKEY_LOCAL_MACHINE, kPolicyPath, 0, NULL, 0,
+        KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &hKey, NULL);
+    if (openResult != ERROR_SUCCESS) {
+        return -2;
+    }
+    DWORD type = 0;
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+    LONG queryResult = RegQueryValueExW(hKey, kPolicyValue, NULL, &type, (LPBYTE)&value, &size);
+    bool missing = (queryResult != ERROR_SUCCESS) || (type != REG_DWORD);
+    bool tempWritten = false;
+    DWORD originalValue = value;
+    if (!missing && (value == 1 || value == 3)) {
+        // 策略已允许服务生成 SAS
+    } else if (missing || value == 0 || value == 2) {
+        DWORD enableValue = (value == 2) ? 3 : 1;
+        if (RegSetValueExW(hKey, kPolicyValue, 0, REG_DWORD, (const BYTE*)&enableValue, sizeof(enableValue)) != ERROR_SUCCESS) {
+            RegCloseKey(hKey);
+            return -1;
+        }
+        tempWritten = true;
+    } else {
+        RegCloseKey(hKey);
+        return -1;
+    }
+
+    int result = 0;
+    HMODULE hSas = LoadLibraryW(L"sas.dll");
+    if (hSas != NULL) {
+        SendSASFn sendSas = reinterpret_cast<SendSASFn>(GetProcAddress(hSas, "SendSAS"));
+        if (sendSas != NULL) {
+            sendSas(FALSE);
+            result = 1;
+        }
+        FreeLibrary(hSas);
+    }
+
+    if (tempWritten) {
+        if (missing) {
+            RegDeleteValueW(hKey, kPolicyValue);
+        } else {
+            RegSetValueExW(hKey, kPolicyValue, 0, REG_DWORD, (const BYTE*)&originalValue, sizeof(originalValue));
+        }
+    }
+    RegCloseKey(hKey);
+    return result;
+}
+
 struct GDIPlusInitializer {
     ULONG_PTR token;
     GdiplusStartupInput input;
@@ -703,7 +814,17 @@ void SimulateKeyEvent(int keyCode, int pressed) {
     input.ki.time = 0;
     input.ki.dwExtraInfo = 0;
 
-    SendInput(1, &input, sizeof(INPUT));
+    // 锁屏切换瞬间输入桌面可能正在 Default/Winlogon 间切换，失败时重新对齐桌面并重试
+    UINT sent = 0;
+    for (int attempt = 0; attempt < 3 && sent == 0; ++attempt) {
+        if (!IsCurrentInputDesktop()) {
+            handleOpenInputDesktop();
+        }
+        sent = SendInput(1, &input, sizeof(INPUT));
+        if (sent == 0) {
+            Sleep(30);
+        }
+    }
 }
 
 void SimulateMouseEvent(int x, int y, int info, int rotations) {
@@ -733,7 +854,16 @@ void SimulateMouseEvent(int x, int y, int info, int rotations) {
         input.mi.mouseData = rotations * 120; // 120 = 1 notch
     }
 
-    SendInput(1, &input, sizeof(INPUT));
+    UINT sent = 0;
+    for (int attempt = 0; attempt < 3 && sent == 0; ++attempt) {
+        if (!IsCurrentInputDesktop()) {
+            handleOpenInputDesktop();
+        }
+        sent = SendInput(1, &input, sizeof(INPUT));
+        if (sent == 0) {
+            Sleep(30);
+        }
+    }
 }
 
 extern "C" {
@@ -741,6 +871,14 @@ extern "C" {
     // 判断当前线程是否在输入桌面
     __declspec(dllexport) BOOL IsCurrentInputDesktopJNA() {
         return IsCurrentInputDesktop();
+    }
+
+    __declspec(dllexport) BOOL IsSessionLockedJNA() {
+        return IsSessionLocked();
+    }
+
+    __declspec(dllexport) int SendSASJNA() {
+        return SendSoftwareSAS();
     }
 
     // 打开输入桌面
